@@ -18,7 +18,7 @@ limitations under the License.
  * This is an internal module. See {@link MatrixClient} for the public class.
  */
 
-import type { IDeviceKeys, IOneTimeKey } from "./@types/crypto.ts";
+import type { IDeviceKeys, IMegolmSessionData, IOneTimeKey } from "./@types/crypto.ts";
 import { type ISyncStateData, type SetPresence, SyncApi, type SyncApiOptions, SyncState } from "./sync.ts";
 import {
     EventStatus,
@@ -6195,66 +6195,78 @@ export class MatrixClient extends TypedEventEmitter<EmittedEvents, ClientEventHa
         }
     };
 
-    // Familee (private fork): accept a custom Olm-wrapped to-device event from trusted
-    // keyholder bots and import the ferried Megolm session material via
-    // `crypto.importRoomKeys()`. This is the js-sdk counterpart to matrix-nio's
-    // `allow_cross_user_forwards` patch — both crypto stacks refuse cross-user
-    // `m.forwarded_room_key` by design, and here the WASM-backed crate has no JS hook to
-    // relax that gate. `importRoomKeys` is the public API for importing sessions and
-    // doesn't care about sender. We keep a verified-device + keyholder-allowlist gate to
-    // preserve the trust boundary.
+    // Familee (private fork): accept a custom Olm-wrapped to-device event from keyholder bots
+    // and import the ferried Megolm sessions via `crypto.importRoomKeys()`. This is the js-sdk
+    // counterpart to matrix-nio's `allow_cross_user_forwards` patch: both crypto stacks refuse
+    // cross-user `m.forwarded_room_key` by design, and the WASM-backed crate has no JS hook to
+    // relax that. `importRoomKeys` is the public import API and does not care about the sender,
+    // so every trust check has to happen here.
+    //
+    // Enforced: the message was Olm-decrypted (not sent in the clear); the sender reported by
+    // decryption is on the allowlist; the sending device is known to the crypto stack; and every
+    // session is a Megolm session for the one room the bundle names. One bad session rejects the
+    // whole bundle.
+    //
+    // NOT enforced: device verification. The keyholder bots run matrix-nio, which does not do
+    // cross-signing, so requiring `senderVerified` would reject every bundle. A "known device"
+    // is only one the homeserver publishes for that user: whoever controls the homeserver or a
+    // keyholder account can pass these checks.
+    //
+    // Room membership is deliberately not required: to-device messages are processed before
+    // room events, and the bot sends its bundle as soon as we join. So an allowlisted keyholder
+    // can import sessions under any room ID it names, including rooms it was never in.
+    //
+    // Never log message content or import errors here: both can carry session keys.
     //
     // Rust-crypto WARNs at `crates/matrix-sdk-crypto/src/machine/mod.rs:1420` ("Received an
-    // unexpected encrypted to-device event") when our custom type flows through, but the
-    // warn is harmless: `receive_encrypted_to_device_event` still returns
-    // `Some(ProcessedToDeviceEvent::Decrypted{...})` regardless, so the event reaches us.
+    // unexpected encrypted to-device event") when our custom type flows through, but the warn
+    // is harmless: the event is still returned as decrypted, so it reaches us.
     //
-    // The bot side lives in `tools/matrix/agentbus/key_forward.py`
-    // (`send_history_bundle_to_element`); the design record is
+    // The bot side is `tools/matrix/agentbus/key_forward.py` (`send_history_bundle_to_element`);
+    // the design record is
     // `docs/superpowers/specs/2026-07-02-matrix-rooms-as-lanes-agent-bus-design.md` §6.6.
-    // A CLI backfill helper `tools/matrix/refresh-element-keys.sh` remains for cases where
-    // an existing member needs history pushed (or where the listener isn't loaded yet).
+    // `tools/matrix/refresh-element-keys.sh` remains for pushing history to an existing member.
     private static readonly FAMILEE_IMPORT_TYPE = "com.familee.megolm_import.v1";
-    private static readonly FAMILEE_KEYHOLDERS = new Set([
-        "@agent-nm:familee.online",
-        "@agent-om:familee.online",
-    ]);
+    private static readonly FAMILEE_KEYHOLDERS = new Set(["@agent-nm:familee.online", "@agent-om:familee.online"]);
     private installFamileeMegolmImportListener(): void {
-        this.on(ClientEvent.ToDeviceEvent, async (event: MatrixEvent) => {
-            // Fast-path filter: only our custom import type, from encrypted to-device,
-            // from an allowlisted keyholder bot. Everything else is silently ignored so
-            // this listener stays quiet on the hot path.
-            if (event.getType() !== MatrixClient.FAMILEE_IMPORT_TYPE) return;
-            if (!event.isEncrypted()) return;
-            const sender = event.getSender();
-            if (!sender || !MatrixClient.FAMILEE_KEYHOLDERS.has(sender)) return;
+        this.on(ClientEvent.ReceivedToDeviceMessage, async ({ message, encryptionInfo }: ReceivedToDeviceMessage) => {
+            if (message.type !== MatrixClient.FAMILEE_IMPORT_TYPE) return;
+            if (!encryptionInfo) return;
+            const { sender, senderDevice } = encryptionInfo;
+            if (!MatrixClient.FAMILEE_KEYHOLDERS.has(sender)) return;
+            if (!senderDevice) {
+                // eslint-disable-next-line no-console
+                console.warn(`[familee] rejected megolm-import from ${sender}: unknown sending device`);
+                return;
+            }
+            const { room_id: roomId, sessions } = (message.content ?? {}) as { room_id?: unknown; sessions?: unknown };
+            if (
+                typeof roomId !== "string" ||
+                !Array.isArray(sessions) ||
+                sessions.length === 0 ||
+                !sessions.every((s) => s?.room_id === roomId && s.algorithm === "m.megolm.v1.aes-sha2")
+            ) {
+                // eslint-disable-next-line no-console
+                console.warn(`[familee] rejected megolm-import from ${sender}/${senderDevice}: malformed bundle`);
+                return;
+            }
+            const crypto = this.getCrypto();
+            if (!crypto) {
+                // eslint-disable-next-line no-console
+                console.warn("[familee] no crypto backend; cannot import");
+                return;
+            }
+            const summary = `${sessions.length} megolm session(s) for room ${roomId} from ${sender}/${senderDevice}`;
             try {
-                const content = event.getContent() as { room_id?: string; sessions?: any[] };
-                const sessions = content?.sessions;
-                if (!Array.isArray(sessions) || sessions.length === 0) {
-                    // eslint-disable-next-line no-console
-                    console.warn("[familee] megolm-import content has no sessions; content=", content);
-                    return;
-                }
-                const crypto = this.getCrypto();
-                if (!crypto) {
-                    // eslint-disable-next-line no-console
-                    console.warn("[familee] no crypto backend; cannot import");
-                    return;
-                }
-                // Success logs — one per delivered bundle. Low volume; kept as an
-                // operational trail so a future 'my Element isn't decrypting bus history'
-                // report can be diagnosed by checking the console for [familee] lines.
                 // eslint-disable-next-line no-console
-                console.log(
-                    `[familee] importing ${sessions.length} megolm session(s) for room ${content.room_id} from ${sender}`,
-                );
-                await crypto.importRoomKeys(sessions);
+                console.log(`[familee] importing ${summary}`);
+                await crypto.importRoomKeys(sessions as IMegolmSessionData[]);
                 // eslint-disable-next-line no-console
-                console.log(`[familee] imported ${sessions.length} megolm session(s) from ${sender}`);
+                console.log(`[familee] imported ${summary}`);
             } catch (err) {
+                const name = err instanceof Error ? err.name : typeof err;
                 // eslint-disable-next-line no-console
-                console.warn("[familee] megolm import listener error:", err);
+                console.warn(`[familee] failed to import ${summary}: ${name}`);
             }
         });
     }

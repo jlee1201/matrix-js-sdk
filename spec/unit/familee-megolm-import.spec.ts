@@ -1,0 +1,150 @@
+/*
+Familee (private fork): tests for the keyholder Megolm-import listener in `client.ts`.
+*/
+
+import { ClientEvent, MatrixClient, MatrixEvent } from "../../src";
+import { type OlmEncryptionInfo } from "../../src/crypto-api";
+
+const IMPORT_TYPE = "com.familee.megolm_import.v1";
+const KEYHOLDER = "@agent-nm:familee.online";
+const ROOM_ID = "!lane:familee.online";
+const SECRET = "SECRET-SESSION-KEY-MATERIAL";
+
+const session = (overrides: Record<string, unknown> = {}): Record<string, unknown> => ({
+    algorithm: "m.megolm.v1.aes-sha2",
+    room_id: ROOM_ID,
+    sender_key: "curve",
+    session_id: "sid",
+    session_key: SECRET,
+    sender_claimed_keys: { ed25519: "ed" },
+    forwarding_curve25519_key_chain: [],
+    ...overrides,
+});
+
+const decrypted = (overrides: Partial<OlmEncryptionInfo> = {}): OlmEncryptionInfo => ({
+    sender: KEYHOLDER,
+    senderDevice: "BOTDEVICE",
+    senderCurve25519KeyBase64: "curve",
+    senderVerified: false,
+    ...overrides,
+});
+
+interface Delivery {
+    type?: string;
+    envelopeSender?: string;
+    content?: Record<string, unknown>;
+    encryptionInfo?: OlmEncryptionInfo | null;
+}
+
+describe("Familee megolm import listener", () => {
+    let client: MatrixClient;
+    let importRoomKeys: ReturnType<typeof vi.fn>;
+    let consoleOutput: unknown[][];
+
+    beforeEach(() => {
+        client = new MatrixClient({ baseUrl: "https://server.example", userId: "@john:familee.online" });
+        importRoomKeys = vi.fn().mockResolvedValue(undefined);
+        vi.spyOn(client, "getCrypto").mockReturnValue({ importRoomKeys } as any);
+        consoleOutput = [];
+        for (const level of ["log", "info", "warn", "error", "debug"] as const) {
+            vi.spyOn(console, level).mockImplementation((...args) => void consoleOutput.push(args));
+        }
+        (client as any).installFamileeMegolmImportListener();
+    });
+
+    afterEach(() => {
+        vi.restoreAllMocks();
+    });
+
+    /** Emit a to-device message the way `SyncApi.processToDeviceMessages` does: both client events. */
+    async function deliver({
+        type = IMPORT_TYPE,
+        envelopeSender = KEYHOLDER,
+        content = { room_id: ROOM_ID, sessions: [session()] },
+        encryptionInfo = decrypted(),
+    }: Delivery = {}): Promise<void> {
+        const message = { type, sender: envelopeSender, content };
+        const legacyEvent = new MatrixEvent(structuredClone(message));
+        if (encryptionInfo) {
+            legacyEvent.makeEncrypted("m.room.encrypted", {}, encryptionInfo.senderCurve25519KeyBase64, "");
+        }
+        client.emit(ClientEvent.ToDeviceEvent, legacyEvent);
+        client.emit(ClientEvent.ReceivedToDeviceMessage, { message, encryptionInfo });
+        await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+
+    it.each(["@agent-nm:familee.online", "@agent-om:familee.online"])(
+        "imports a bundle from keyholder %s exactly once",
+        async (sender) => {
+            await deliver({ envelopeSender: sender, encryptionInfo: decrypted({ sender }) });
+
+            expect(importRoomKeys).toHaveBeenCalledTimes(1);
+            expect(importRoomKeys).toHaveBeenCalledWith([session()]);
+        },
+    );
+
+    it("ignores other to-device event types", async () => {
+        await deliver({ type: "m.something.else" });
+
+        expect(importRoomKeys).not.toHaveBeenCalled();
+    });
+
+    it("ignores a plaintext message", async () => {
+        await deliver({ encryptionInfo: null });
+
+        expect(importRoomKeys).not.toHaveBeenCalled();
+    });
+
+    it("ignores a sender that is not a keyholder", async () => {
+        const sender = "@mallory:familee.online";
+        await deliver({ envelopeSender: sender, encryptionInfo: decrypted({ sender }) });
+
+        expect(importRoomKeys).not.toHaveBeenCalled();
+    });
+
+    it("goes by the sender from decryption, not the one on the message", async () => {
+        await deliver({ encryptionInfo: decrypted({ sender: "@mallory:familee.online" }) });
+
+        expect(importRoomKeys).not.toHaveBeenCalled();
+    });
+
+    it("ignores a message with no known sending device", async () => {
+        await deliver({ encryptionInfo: decrypted({ senderDevice: undefined }) });
+
+        expect(importRoomKeys).not.toHaveBeenCalled();
+    });
+
+    it.each<[string, Record<string, unknown>]>([
+        ["no room_id", { sessions: [session()] }],
+        ["a non-string room_id", { room_id: 1, sessions: [session({ room_id: 1 })] }],
+        ["a session for another room", { room_id: ROOM_ID, sessions: [session(), session({ room_id: "!other:x" })] }],
+        ["a session with another algorithm", { room_id: ROOM_ID, sessions: [session({ algorithm: "m.other" })] }],
+        ["a session that is not an object", { room_id: ROOM_ID, sessions: [null] }],
+        ["no sessions", { room_id: ROOM_ID, sessions: [] }],
+        ["sessions that is not a list", { room_id: ROOM_ID, sessions: session() }],
+    ])("imports nothing from a bundle with %s", async (_label, content) => {
+        await deliver({ content });
+
+        expect(importRoomKeys).not.toHaveBeenCalled();
+        expect(consoleOutput.length).toBeGreaterThan(0);
+        expect(JSON.stringify(consoleOutput)).not.toContain(SECRET);
+    });
+
+    it("rejects a bundle with null content without throwing", async () => {
+        await deliver({ content: null as any });
+
+        expect(importRoomKeys).not.toHaveBeenCalled();
+        expect(consoleOutput).toEqual([[expect.stringContaining("malformed bundle")]]);
+    });
+
+    it("does not log key material when the import throws", async () => {
+        importRoomKeys.mockRejectedValue(new Error(`invalid value: ${SECRET}`));
+
+        await deliver();
+
+        expect(consoleOutput.length).toBeGreaterThan(0);
+        expect(consoleOutput.flat().map((arg) => String((arg as Error)?.message ?? JSON.stringify(arg)))).not.toEqual(
+            expect.arrayContaining([expect.stringContaining(SECRET)]),
+        );
+    });
+});
