@@ -6231,19 +6231,31 @@ export class MatrixClient extends TypedEventEmitter<EmittedEvents, ClientEventHa
     // `tools/matrix/refresh-element-keys.sh` remains for pushing history to an existing member.
     private static readonly FAMILEE_IMPORT_TYPE = "com.familee.megolm_import.v1";
     private static readonly FAMILEE_KEYHOLDERS = new Set(["@agent-nm:familee.online", "@agent-om:familee.online"]);
-    /** Is the sending device verified here, under the identity key that Olm-decrypted the message? */
-    private static async famileeDeviceIsVerified(
+    /**
+     * Why the sending device may not import here, or null if it may: it must be verified locally in
+     * this client (decision 8; cross-signing trust is account-wide, so it does not count), under the
+     * identity key that Olm-decrypted the message.
+     *
+     * The identity-key comparison is load-bearing: an attacker's unpublished Olm account can put
+     * self-signed `sender_device_keys` (MSC4147) naming a pinned device id in its plaintext, and
+     * rust then reports that id as `senderDevice`. Keep `getUserDeviceInfo` reading the local store
+     * only (no `downloadUncached`): a download would take the identity key from the server.
+     */
+    private static async famileeDeviceRejection(
         crypto: CryptoApi,
         { sender, senderCurve25519KeyBase64 }: OlmEncryptionInfo,
         senderDevice: string,
-    ): Promise<boolean> {
+    ): Promise<string | null> {
         try {
             const status = await crypto.getDeviceVerificationStatus(sender, senderDevice);
-            if (status?.isVerified() !== true) return false;
+            if (status?.localVerified !== true) return "device not verified in this client";
             const device = (await crypto.getUserDeviceInfo([sender])).get(sender)?.get(senderDevice);
-            return !!device && device.getIdentityKey() === senderCurve25519KeyBase64;
-        } catch {
-            return false;
+            if (!device || device.getIdentityKey() !== senderCurve25519KeyBase64) {
+                return "identity key does not match the pinned device";
+            }
+            return null;
+        } catch (err) {
+            return `verification lookup failed: ${err instanceof Error ? err.name : typeof err}`;
         }
     }
 
@@ -6275,9 +6287,10 @@ export class MatrixClient extends TypedEventEmitter<EmittedEvents, ClientEventHa
                 console.warn("[familee] no crypto backend; cannot import");
                 return;
             }
-            if (!(await MatrixClient.famileeDeviceIsVerified(crypto, encryptionInfo, senderDevice))) {
+            const rejection = await MatrixClient.famileeDeviceRejection(crypto, encryptionInfo, senderDevice);
+            if (rejection !== null) {
                 // eslint-disable-next-line no-console
-                console.warn(`[familee] rejected megolm-import from ${sender}/${senderDevice}: device not verified`);
+                console.warn(`[familee] rejected megolm-import from ${sender}/${senderDevice}: ${rejection}`);
                 return;
             }
             const summary = `${sessions.length} megolm session(s) for room ${roomId} from ${sender}/${senderDevice}`;

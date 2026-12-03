@@ -20,7 +20,7 @@ import { IDBFactory } from "fake-indexeddb";
 import Olm from "@matrix-org/olm";
 
 import { getSyncResponse, syncPromise } from "../../test-utils/test-utils";
-import { createClient, type MatrixClient } from "../../../src";
+import { ClientEvent, createClient, type MatrixClient } from "../../../src";
 import * as testData from "../../test-utils/crypto-test-data";
 import { E2EKeyResponder } from "../../test-utils/E2EKeyResponder";
 import { SyncResponder } from "../../test-utils/SyncResponder";
@@ -107,11 +107,15 @@ describe("familee megolm import", () => {
         await syncPromise(aliceClient);
 
         if (verifyDevice) {
-            // Alice shares no room with the keyholder, so fetch its device list before pinning it.
+            // setDeviceVerified needs the device in alice's store; fetch it rather than relying on
+            // the background key query having finished.
             await aliceClient.getCrypto()!.getUserDeviceInfo([KEYHOLDER], true);
             await aliceClient.getCrypto()!.setDeviceVerified(KEYHOLDER, "BOTDEVICE");
         }
 
+        aliceClient.on(ClientEvent.ReceivedToDeviceMessage, ({ message }) => {
+            if (message.type === "com.familee.megolm_import.v1") delivered.push(message.type);
+        });
         const p2pSession = await establishOlmSession(aliceClient, e2eKeyReceiver, syncResponder, account);
         const event = encryptOlmEvent({
             sender: KEYHOLDER,
@@ -131,6 +135,12 @@ describe("familee megolm import", () => {
         await syncPromise(aliceClient);
     }
 
+    /** Import messages that reached the listener's event (so a negative result is a real rejection). */
+    let delivered: string[] = [];
+    beforeEach(() => {
+        delivered = [];
+    });
+
     const importedSessionIds = async (): Promise<string[]> =>
         (await aliceClient.getCrypto()!.exportRoomKeys()).map((key) => key.session_id);
 
@@ -147,6 +157,56 @@ describe("familee megolm import", () => {
         await sendBundle(true);
         await new Promise((resolve) => setTimeout(resolve, 500));
 
+        expect(delivered).toEqual(["com.familee.megolm_import.v1"]);
+        expect(await importedSessionIds()).not.toContain(testData.MEGOLM_SESSION_DATA.session_id);
+    }, 15000);
+
+    it("imports nothing when an unpublished device claims a pinned device id", async () => {
+        // The attacker never publishes its device, but its Olm plaintext carries self-signed
+        // `sender_device_keys` (MSC4147) naming BOTDEVICE. Rust reports senderDevice "BOTDEVICE",
+        // and BOTDEVICE is pinned, so only the identity-key comparison rejects it.
+        await Olm.init();
+        const bot = new Olm.Account();
+        bot.create();
+        e2eKeyResponder.addDeviceKeys(getTestOlmAccountKeys(bot, KEYHOLDER, "BOTDEVICE"));
+        await aliceClient.startClient();
+        await syncPromise(aliceClient);
+        syncResponder.sendOrQueueSyncResponse({});
+        await syncPromise(aliceClient);
+        await aliceClient.getCrypto()!.getUserDeviceInfo([KEYHOLDER], true);
+        await aliceClient.getCrypto()!.setDeviceVerified(KEYHOLDER, "BOTDEVICE");
+
+        const attacker = new Olm.Account();
+        attacker.create();
+        const fakeKeys = getTestOlmAccountKeys(attacker, KEYHOLDER, "BOTDEVICE");
+        const seen: Array<{ senderDevice?: string; senderVerified?: boolean } | null> = [];
+        aliceClient.on(ClientEvent.ReceivedToDeviceMessage, ({ message, encryptionInfo }) => {
+            if (message.type === "com.familee.megolm_import.v1") seen.push(encryptionInfo);
+        });
+        const p2pSession = await establishOlmSession(aliceClient, e2eKeyReceiver, syncResponder, attacker);
+        const plaintext = {
+            content: { room_id: testData.MEGOLM_SESSION_DATA.room_id, sessions: [testData.MEGOLM_SESSION_DATA] },
+            recipient: aliceClient.getUserId()!,
+            recipient_keys: { ed25519: e2eKeyReceiver.getSigningKey() },
+            keys: { ed25519: fakeKeys.keys["ed25519:BOTDEVICE"] },
+            sender: KEYHOLDER,
+            type: "com.familee.megolm_import.v1",
+            sender_device_keys: fakeKeys,
+        };
+        const event = {
+            content: {
+                algorithm: "m.olm.v1.curve25519-aes-sha2",
+                ciphertext: { [e2eKeyReceiver.getDeviceKey()]: p2pSession.encrypt(JSON.stringify(plaintext)) },
+                sender_key: fakeKeys.keys["curve25519:BOTDEVICE"],
+            },
+            sender: KEYHOLDER,
+            type: "m.room.encrypted",
+        };
+        syncResponder.sendOrQueueSyncResponse({ to_device: { events: [event] } });
+        await syncPromise(aliceClient);
+        await new Promise((resolve) => setTimeout(resolve, 500));
+
+        expect(seen).toEqual([expect.objectContaining({ senderDevice: "BOTDEVICE", senderVerified: false })]);
         expect(await importedSessionIds()).not.toContain(testData.MEGOLM_SESSION_DATA.session_id);
     }, 15000);
 

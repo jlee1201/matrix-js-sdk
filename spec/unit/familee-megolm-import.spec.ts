@@ -44,8 +44,12 @@ describe("Familee megolm import listener", () => {
     let consoleOutput: unknown[][];
 
     /** The crypto stack's view of the keyholder's device. */
-    function knownDevice({ verified = true, identityKey = "curve" } = {}): void {
-        getDeviceVerificationStatus.mockResolvedValue({ isVerified: () => verified });
+    function knownDevice({ verified = true, crossSigned = false, identityKey = "curve" } = {}): void {
+        getDeviceVerificationStatus.mockResolvedValue({
+            isVerified: () => verified || crossSigned,
+            localVerified: verified,
+            crossSigningVerified: crossSigned,
+        });
         getUserDeviceInfo.mockResolvedValue(
             new Map([[KEYHOLDER, new Map([["BOTDEVICE", { getIdentityKey: () => identityKey }]])]]),
         );
@@ -154,12 +158,32 @@ describe("Familee megolm import listener", () => {
         expect(importRoomKeys).not.toHaveBeenCalled();
     });
 
-    it("rejects a bundle when the verification lookup throws", async () => {
-        getDeviceVerificationStatus.mockRejectedValue(new Error("store closed"));
+    it("rejects a bundle when the verification lookup throws, logging only the error name", async () => {
+        getDeviceVerificationStatus.mockRejectedValue(new TypeError(`store closed ${SECRET}`));
 
         await deliver();
 
         expect(importRoomKeys).not.toHaveBeenCalled();
+        expect(consoleOutput).toEqual([[expect.stringContaining("TypeError")]]);
+        expect(JSON.stringify(consoleOutput)).not.toContain(SECRET);
+    });
+
+    it("rejects a device verified only through cross-signing", async () => {
+        // Decision 8 says verified locally in this client; cross-signing trust is account-wide.
+        knownDevice({ verified: false, crossSigned: true });
+
+        await deliver();
+
+        expect(importRoomKeys).not.toHaveBeenCalled();
+    });
+
+    it("reads the device list from the local store only", async () => {
+        // Downloading would take the identity key from the server while the verification status
+        // comes from the store, which an unpublished device claiming a pinned id could exploit.
+        await deliver();
+
+        expect(getUserDeviceInfo).toHaveBeenCalledWith([KEYHOLDER]);
+        expect(getUserDeviceInfo.mock.calls.every((args: unknown[]) => args.length === 1)).toBe(true);
     });
 
     it("rejects a verified device id whose identity key is not the one that sent it", async () => {
@@ -168,6 +192,7 @@ describe("Familee megolm import listener", () => {
         await deliver();
 
         expect(importRoomKeys).not.toHaveBeenCalled();
+        expect(consoleOutput).toEqual([[expect.stringContaining("identity key does not match")]]);
     });
 
     it("rejects when the verified device is missing from the device list", async () => {
