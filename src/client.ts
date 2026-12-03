@@ -230,6 +230,7 @@ import {
     type CryptoCallbacks,
     CryptoEvent,
     type CryptoEventHandlerMap,
+    type OlmEncryptionInfo,
 } from "./crypto-api/index.ts";
 import {
     type SecretStorageKeyDescription,
@@ -6203,14 +6204,16 @@ export class MatrixClient extends TypedEventEmitter<EmittedEvents, ClientEventHa
     // so every trust check has to happen here.
     //
     // Enforced: the message was Olm-decrypted (not sent in the clear); the sender reported by
-    // decryption is on the allowlist; the sending device is known to the crypto stack; and every
-    // session is a Megolm session for the one room the bundle names. One bad session rejects the
-    // whole bundle.
+    // decryption is on the allowlist; the sending device is verified in this client's crypto
+    // store and its identity key is the one that Olm-decrypted the message; and every session is
+    // a Megolm session for the one room the bundle names. One bad session rejects the whole
+    // bundle.
     //
-    // NOT enforced: device verification. The keyholder bots run matrix-nio, which does not do
-    // cross-signing, so requiring `senderVerified` would reject every bundle. A "known device"
-    // is only one the homeserver publishes for that user: whoever controls the homeserver or a
-    // keyholder account can pass these checks.
+    // Device verification (decision 8, 2026-12-02): the keyholder bots run matrix-nio, which does
+    // not cross-sign, so their devices are verified only when John pins each one locally (for
+    // example Element's `/verify <user id> <device id> <ed25519 fingerprint>`). Until then every
+    // bundle is rejected. A device the homeserver merely publishes is not enough: whoever
+    // controls the homeserver could publish one. `senderVerified` from decryption is not used.
     //
     // Room membership is deliberately not required: to-device messages are processed before
     // room events, and the bot sends its bundle as soon as we join. So an allowlisted keyholder
@@ -6228,6 +6231,22 @@ export class MatrixClient extends TypedEventEmitter<EmittedEvents, ClientEventHa
     // `tools/matrix/refresh-element-keys.sh` remains for pushing history to an existing member.
     private static readonly FAMILEE_IMPORT_TYPE = "com.familee.megolm_import.v1";
     private static readonly FAMILEE_KEYHOLDERS = new Set(["@agent-nm:familee.online", "@agent-om:familee.online"]);
+    /** Is the sending device verified here, under the identity key that Olm-decrypted the message? */
+    private static async famileeDeviceIsVerified(
+        crypto: CryptoApi,
+        { sender, senderCurve25519KeyBase64 }: OlmEncryptionInfo,
+        senderDevice: string,
+    ): Promise<boolean> {
+        try {
+            const status = await crypto.getDeviceVerificationStatus(sender, senderDevice);
+            if (status?.isVerified() !== true) return false;
+            const device = (await crypto.getUserDeviceInfo([sender])).get(sender)?.get(senderDevice);
+            return !!device && device.getIdentityKey() === senderCurve25519KeyBase64;
+        } catch {
+            return false;
+        }
+    }
+
     private installFamileeMegolmImportListener(): void {
         this.on(ClientEvent.ReceivedToDeviceMessage, async ({ message, encryptionInfo }: ReceivedToDeviceMessage) => {
             if (message.type !== MatrixClient.FAMILEE_IMPORT_TYPE) return;
@@ -6254,6 +6273,11 @@ export class MatrixClient extends TypedEventEmitter<EmittedEvents, ClientEventHa
             if (!crypto) {
                 // eslint-disable-next-line no-console
                 console.warn("[familee] no crypto backend; cannot import");
+                return;
+            }
+            if (!(await MatrixClient.famileeDeviceIsVerified(crypto, encryptionInfo, senderDevice))) {
+                // eslint-disable-next-line no-console
+                console.warn(`[familee] rejected megolm-import from ${sender}/${senderDevice}: device not verified`);
                 return;
             }
             const summary = `${sessions.length} megolm session(s) for room ${roomId} from ${sender}/${senderDevice}`;
