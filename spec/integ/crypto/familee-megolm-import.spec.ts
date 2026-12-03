@@ -93,7 +93,7 @@ describe("familee megolm import", () => {
     });
 
     /** Send alice a key bundle from a keyholder device, optionally without publishing that device's keys. */
-    async function sendBundle(publishDevice: boolean): Promise<void> {
+    async function sendBundle(publishDevice: boolean, verifyDevice = false): Promise<void> {
         await Olm.init();
         const account = new Olm.Account();
         account.create();
@@ -105,6 +105,12 @@ describe("familee megolm import", () => {
         // a second sync, so that the key query triggered by the first has been processed
         syncResponder.sendOrQueueSyncResponse({});
         await syncPromise(aliceClient);
+
+        if (verifyDevice) {
+            // Alice shares no room with the keyholder, so fetch its device list before pinning it.
+            await aliceClient.getCrypto()!.getUserDeviceInfo([KEYHOLDER], true);
+            await aliceClient.getCrypto()!.setDeviceVerified(KEYHOLDER, "BOTDEVICE");
+        }
 
         const p2pSession = await establishOlmSession(aliceClient, e2eKeyReceiver, syncResponder, account);
         const event = encryptOlmEvent({
@@ -128,13 +134,21 @@ describe("familee megolm import", () => {
     const importedSessionIds = async (): Promise<string[]> =>
         (await aliceClient.getCrypto()!.exportRoomKeys()).map((key) => key.session_id);
 
-    it("imports a session sent by an unverified but published keyholder device", async () => {
-        await sendBundle(true);
+    it("imports a session sent by a locally verified keyholder device", async () => {
+        await sendBundle(true, true);
 
         await vi.waitFor(async () =>
             expect(await importedSessionIds()).toContain(testData.MEGOLM_SESSION_DATA.session_id),
         );
     });
+
+    it("imports nothing from an unverified but published keyholder device", async () => {
+        // Decision 8 (2026-12-02): a device the homeserver publishes is not enough.
+        await sendBundle(true);
+        await new Promise((resolve) => setTimeout(resolve, 500));
+
+        expect(await importedSessionIds()).not.toContain(testData.MEGOLM_SESSION_DATA.session_id);
+    }, 15000);
 
     it("imports nothing when the sending device's keys are not published", async () => {
         await sendBundle(false);

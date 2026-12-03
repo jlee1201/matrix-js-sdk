@@ -39,12 +39,29 @@ interface Delivery {
 describe("Familee megolm import listener", () => {
     let client: MatrixClient;
     let importRoomKeys: ReturnType<typeof vi.fn>;
+    let getDeviceVerificationStatus: ReturnType<typeof vi.fn>;
+    let getUserDeviceInfo: ReturnType<typeof vi.fn>;
     let consoleOutput: unknown[][];
+
+    /** The crypto stack's view of the keyholder's device. */
+    function knownDevice({ verified = true, identityKey = "curve" } = {}): void {
+        getDeviceVerificationStatus.mockResolvedValue({ isVerified: () => verified });
+        getUserDeviceInfo.mockResolvedValue(
+            new Map([[KEYHOLDER, new Map([["BOTDEVICE", { getIdentityKey: () => identityKey }]])]]),
+        );
+    }
 
     beforeEach(() => {
         client = new MatrixClient({ baseUrl: "https://server.example", userId: "@john:familee.online" });
         importRoomKeys = vi.fn().mockResolvedValue(undefined);
-        vi.spyOn(client, "getCrypto").mockReturnValue({ importRoomKeys } as any);
+        getDeviceVerificationStatus = vi.fn();
+        getUserDeviceInfo = vi.fn();
+        knownDevice();
+        vi.spyOn(client, "getCrypto").mockReturnValue({
+            importRoomKeys,
+            getDeviceVerificationStatus,
+            getUserDeviceInfo,
+        } as any);
         consoleOutput = [];
         for (const level of ["log", "info", "warn", "error", "debug"] as const) {
             vi.spyOn(console, level).mockImplementation((...args) => void consoleOutput.push(args));
@@ -76,6 +93,9 @@ describe("Familee megolm import listener", () => {
     it.each(["@agent-nm:familee.online", "@agent-om:familee.online"])(
         "imports a bundle from keyholder %s exactly once",
         async (sender) => {
+            getUserDeviceInfo.mockResolvedValue(
+                new Map([[sender, new Map([["BOTDEVICE", { getIdentityKey: () => "curve" }]])]]),
+            );
             await deliver({ envelopeSender: sender, encryptionInfo: decrypted({ sender }) });
 
             expect(importRoomKeys).toHaveBeenCalledTimes(1);
@@ -110,6 +130,58 @@ describe("Familee megolm import listener", () => {
 
     it("ignores a message with no known sending device", async () => {
         await deliver({ encryptionInfo: decrypted({ senderDevice: undefined }) });
+
+        expect(importRoomKeys).not.toHaveBeenCalled();
+    });
+
+    // Decision 8 (2026-12-02): only a verified sending device. The keyholders run matrix-nio,
+    // which does not cross-sign, so in practice John pins each agent device in Element Web.
+    it("rejects a bundle from an unverified device", async () => {
+        knownDevice({ verified: false });
+
+        await deliver();
+
+        expect(getDeviceVerificationStatus).toHaveBeenCalledWith(KEYHOLDER, "BOTDEVICE");
+        expect(importRoomKeys).not.toHaveBeenCalled();
+        expect(consoleOutput).toEqual([[expect.stringContaining("not verified")]]);
+    });
+
+    it("rejects a bundle when the device's verification status is unknown", async () => {
+        getDeviceVerificationStatus.mockResolvedValue(null);
+
+        await deliver();
+
+        expect(importRoomKeys).not.toHaveBeenCalled();
+    });
+
+    it("rejects a bundle when the verification lookup throws", async () => {
+        getDeviceVerificationStatus.mockRejectedValue(new Error("store closed"));
+
+        await deliver();
+
+        expect(importRoomKeys).not.toHaveBeenCalled();
+    });
+
+    it("rejects a verified device id whose identity key is not the one that sent it", async () => {
+        knownDevice({ identityKey: "another-curve" });
+
+        await deliver();
+
+        expect(importRoomKeys).not.toHaveBeenCalled();
+    });
+
+    it("rejects when the verified device is missing from the device list", async () => {
+        getUserDeviceInfo.mockResolvedValue(new Map());
+
+        await deliver();
+
+        expect(importRoomKeys).not.toHaveBeenCalled();
+    });
+
+    it("ignores senderVerified from decryption when the device is not verified", async () => {
+        knownDevice({ verified: false });
+
+        await deliver({ encryptionInfo: decrypted({ senderVerified: true }) });
 
         expect(importRoomKeys).not.toHaveBeenCalled();
     });
